@@ -610,6 +610,63 @@ def test_segment_retry_unblocks_dependent_stages_after_download_failure(
         assert after["ai_error"] is None
 
 
+def test_segment_video_retry_without_candidates_preserves_failed_transcript(monkeypatch, tmp_path):
+    duration = 3800
+    transcript_available = False
+    transcript_calls = []
+
+    def download(url, folder, start, end, **kwargs):
+        if start == 0 and folder.name.startswith("video-"):
+            raise TimeoutError("Replacement video unavailable")
+        source = folder / "source.mkv"
+        source.write_bytes(b"audio" if start == 0 else b"video")
+        return source
+
+    def audio(path, length):
+        energy = np.zeros(round(length))
+        if path.read_bytes() == b"audio":
+            energy[110] = 1
+        return np.full_like(energy, -80), energy, np.zeros_like(energy)
+
+    def visual(path, length, count):
+        if path.read_bytes() == b"audio":
+            raise RuntimeError("No video track")
+        return np.zeros(count)
+
+    def transcribe(path, lo, hi, language):
+        transcript_calls.append(path)
+        if not transcript_available:
+            raise RuntimeError("Transcription unavailable")
+        return [{"word": "Recovered", "start": 110, "end": 111}]
+
+    monkeypatch.setattr("clipper_studio.api.fetch_metadata", lambda *a: {"duration": duration})
+    monkeypatch.setattr("clipper_studio.api.fetch_chat", lambda *a: ({"duration": duration}, []))
+    monkeypatch.setattr("clipper_studio.api.download_section", download)
+    monkeypatch.setattr("clipper_studio.api.source_track_kinds",
+                        lambda path: {"audio", "video"} if path.read_bytes() == b"video" else {"audio"})
+    monkeypatch.setattr("clipper_studio.media_analysis._audio", audio)
+    monkeypatch.setattr("clipper_studio.media_analysis._visual", visual)
+    monkeypatch.setattr("clipper_studio.media_analysis._transcribe", transcribe)
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        jid = client.post("/api/jobs", json={"url": REPLAY_URL}).json()["id"]
+        base = f"/api/jobs/{jid}"
+        app.state.pending.join()
+        prior = client.get(base).json()["stages"]["transcript_generation"]
+        assert prior["status"] == "failed"
+        assert len(transcript_calls) == 1
+        assert client.post(f"{base}/stages/video_analysis/retry").status_code == 202
+        app.state.pending.join()
+        assert len(transcript_calls) == 1
+        assert client.get(base).json()["stages"]["transcript_generation"] == prior
+        transcript_available = True
+        assert client.post(f"{base}/stages/transcript_generation/retry").status_code == 202
+        app.state.pending.join()
+        job = client.get(base).json()
+        assert job["stages"]["transcript_generation"]["status"] == "completed"
+        assert job["moments"][0]["transcript"] == "Recovered"
+
+
 def test_segment_failures_advance_scan_and_preserve_partial_coverage(monkeypatch, tmp_path):
     duration = 3800
     ranges = media_ranges(duration)
