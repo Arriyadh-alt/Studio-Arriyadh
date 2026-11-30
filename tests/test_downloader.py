@@ -65,7 +65,8 @@ main(Path(sys.argv[1]))
     assert video is None
 
 
-def test_section_has_its_own_budget_after_waiting_for_cookie_lock(monkeypatch, tmp_path):
+@pytest.mark.parametrize("writeback", [True, False])
+def test_section_has_its_own_budget_after_waiting_for_cookie_lock(monkeypatch, tmp_path, writeback):
     spawn = subprocess.Popen
     cookie_file = tmp_path / "cookies.txt"
     cookie_file.write_text("# Netscape HTTP Cookie File\n")
@@ -120,11 +121,13 @@ main(Path(sys.argv[1]))
         fcntl.flock(lock, fcntl.LOCK_EX)
 
         def release_after_download_budget():
-            if time.monotonic() - started_waiting > 1:
+            if writeback and time.monotonic() - started_waiting > 1:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
+        if not writeback:
+            monkeypatch.setattr("clipper_studio.download_worker.COOKIE_WAIT_TIMEOUT", .01)
         result = run_download("section", ["https://youtu.be/video", tmp_path, 5, 30],
-                              timeout=1, check=release_after_download_budget)
+                              {"writeback": writeback}, timeout=1, check=release_after_download_budget)
     assert Path(result) == tmp_path / "section.mp4"
 
 

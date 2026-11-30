@@ -8,21 +8,28 @@ import re
 import select
 import subprocess
 import tempfile
+import time
 import urllib.request
 
 import numpy as np
 
 
-def _frames(path, options, size, limit):
+def _frames(path, options, size, limit, *, timeout=None):
     """Read at most one analysis frame at a time; always reap ffmpeg."""
     command = ["ffmpeg", "-v", "error", "-i", str(path), "-t", str(limit), *options, "pipe:1"]
+    deadline = time.monotonic() + (timeout if timeout is not None else min(900, max(90, 60 + limit / 2)))
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors)
         try:
             while True:
                 data = bytearray()
                 while len(data) < size:
-                    if not select.select([process.stdout], [], [], 45)[0]:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("FFmpeg exceeded its analysis time limit.")
+                    if not select.select([process.stdout], [], [], min(45, remaining))[0]:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("FFmpeg exceeded its analysis time limit.")
                         raise TimeoutError("FFmpeg stopped producing analysis frames.")
                     part = os.read(process.stdout.fileno(), size - len(data))
                     if not part:

@@ -4,6 +4,8 @@ import json
 import uuid
 from typing import Literal
 
+from shorts_clipper.youtube import YouTubeAccessError
+
 Stage = Literal["source_validation", "video_analysis", "audio_analysis", "transcript_generation",
                 "chat_analysis", "viral_moment_detection", "ai_director", "final_rendering"]
 ANALYSIS_STAGES = ("video_analysis", "audio_analysis", "transcript_generation")
@@ -88,16 +90,23 @@ class AnalysisTracker:
         self.cache, self.publish, self.check = cache, publish, check
         self.expected = {}
         self.done = {name: {} for name in ANALYSIS_STAGES}
-        self.errors = {name: set() for name in ANALYSIS_STAGES}
+        self.errors = {name: {} for name in ANALYSIS_STAGES}
         self.started = set()
         self.frozen = frozen
 
     def expect(self, stage, count):
         self.expected[stage] = count
 
-    def progress(self, stage):
+    def progress(self, stage, *, include_failures=False):
         expected = self.expected.get(stage, 1)
-        return min(99, 100 * len(self.done[stage]) / max(1, expected))
+        count = len(self.done[stage] | self.errors[stage]) if include_failures else len(self.done[stage])
+        return min(100 if include_failures else 99, 100 * count / max(1, expected))
+
+    def fail(self, stage, key, error=None):
+        if stage not in self.frozen:
+            self.errors[stage][key] = error
+            self.publish(stage, "processing", self.progress(stage, include_failures=True))
+            self.started.add(stage)
 
     def run(self, stage, key, work):
         self.check()
@@ -113,13 +122,14 @@ class AnalysisTracker:
                 value = work()
                 self.check()
                 self.cache.write(name, value)
-            except Exception:
+            except Exception as error:
                 self.check()
-                self.errors[stage].add(key)
+                self.fail(stage, key, error)
                 raise
         self.done[stage][key] = f"checkpoints/{name}"
         if stage in self.started:
-            self.publish(stage, "processing", self.progress(stage), artifacts=(f"checkpoints/{name}",))
+            self.publish(stage, "processing", self.progress(stage, include_failures=True),
+                         artifacts=(f"checkpoints/{name}",))
         return value
 
     def finish(self, required_error=None):
@@ -127,13 +137,16 @@ class AnalysisTracker:
             if stage in self.frozen:
                 continue
             done, errors, expected = self.done[stage], self.errors[stage], self.expected.get(stage)
+            access = next((str(e) for e in errors.values() if isinstance(e, YouTubeAccessError)), None)
             if errors or (done and expected is not None and len(done) < expected):
                 self.publish(stage, "partially_completed" if done else "failed", self.progress(stage),
-                             "Some inputs could not be processed." if done else "This stage could not be completed.",
+                             access or ("Some inputs could not be processed." if done else
+                                        "This stage could not be completed."),
                              done.values())
             elif done:
                 self.publish(stage, "completed", artifacts=done.values())
             elif stage in self.started or (stage == "audio_analysis" and required_error):
-                self.publish(stage, "failed", error="Audio was unavailable for AI analysis.")
+                self.publish(stage, "failed", error=str(required_error) if isinstance(required_error, YouTubeAccessError)
+                             else "Audio was unavailable for AI analysis.")
             else:
                 self.publish(stage, "skipped")

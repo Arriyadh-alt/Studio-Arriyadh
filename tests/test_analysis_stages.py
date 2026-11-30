@@ -9,6 +9,7 @@ from clipper_studio.api import create_app
 from clipper_studio.chat import ChatReplayError
 from clipper_studio.media_analysis import analyze_ranges, media_ranges
 from clipper_studio.stages import Checkpoints
+from shorts_clipper.youtube import YouTubeAccessError
 from test_api import REPLAY_URL, media, saved_job, wait_job
 
 
@@ -30,6 +31,7 @@ def test_restart_during_segment_scan_resumes_from_disk(tmp_path, monkeypatch):
 
     def download(url, folder, start, end, **options):
         assert options["analysis"]
+        assert not options["writeback"]
         downloads.append(start)
         if start == ranges[1].start and downloads.count(start) == 1:
             blocked.set()
@@ -555,6 +557,162 @@ def test_segmented_video_retry_redownloads_only_audio_only_segments(tmp_path, mo
         assert job["stages"]["video_analysis"]["status"] == "completed"
         manifest = tmp_path / jid / "checkpoints" / "media" / f"{ranges[0].key}.json"
         assert json.loads(manifest.read_text())["tracks"] == ["audio", "video"]
+
+
+@pytest.mark.parametrize(("content", "target", "dependent"), [
+    ("gaming", "audio_analysis", "video_analysis"),
+    ("gaming", "video_analysis", "audio_analysis"),
+    ("podcast", "audio_analysis", "transcript_generation"),
+])
+def test_segment_retry_unblocks_dependent_stages_after_download_failure(
+        monkeypatch, tmp_path, content, target, dependent):
+    duration = 3800
+    recovered = False
+
+    def download(url, folder, start, end, **kwargs):
+        if not recovered:
+            raise YouTubeAccessError("Refresh YouTube cookies.")
+        source = folder / "source.mkv"
+        source.write_bytes(b"media")
+        return source
+
+    def no_chat(*args):
+        raise ChatReplayError("No chat")
+
+    monkeypatch.setattr("clipper_studio.api.fetch_metadata", lambda *a: {"duration": duration})
+    monkeypatch.setattr("clipper_studio.api.fetch_chat", no_chat)
+    monkeypatch.setattr("clipper_studio.api.download_section", download)
+    monkeypatch.setattr("clipper_studio.api.source_track_kinds", lambda path: {"audio", "video"})
+    monkeypatch.setattr("clipper_studio.media_analysis._audio",
+                        lambda path, length: tuple(np.zeros(round(length)) for _ in range(3)))
+    monkeypatch.setattr("clipper_studio.media_analysis._visual", lambda p, d, n: np.zeros(n))
+    monkeypatch.setattr("clipper_studio.media_analysis.voice_features", lambda *a: np.zeros((0, 25)))
+    monkeypatch.setattr("clipper_studio.media_analysis.transcribe_all", lambda *a: [])
+    monkeypatch.setattr("clipper_studio.media_analysis.analyze_podcast", lambda *a, **k: [])
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        jid = client.post("/api/jobs", json={"url": REPLAY_URL, "content_type": content}).json()["id"]
+        base = f"/api/jobs/{jid}"
+        app.state.pending.join()
+        before = client.get(base).json()
+        assert before["status"] == "failed"
+        for name in (target, dependent):
+            assert before["stages"][name]["status"] == "failed"
+            assert not before["stages"][name]["artifacts"]
+        recovered = True
+        assert client.post(f"{base}/stages/{target}/retry").status_code == 202
+        app.state.pending.join()
+        after = client.get(base).json()
+        for name in (target, dependent):
+            assert after["stages"][name]["status"] == "completed"
+            assert after["stages"][name]["artifacts"]
+        assert after["status"] == "completed"
+        assert after["ai_error"] is None
+
+
+def test_segment_video_retry_without_candidates_preserves_failed_transcript(monkeypatch, tmp_path):
+    duration = 3800
+    transcript_available = False
+    transcript_calls = []
+
+    def download(url, folder, start, end, **kwargs):
+        if start == 0 and folder.name.startswith("video-"):
+            raise TimeoutError("Replacement video unavailable")
+        source = folder / "source.mkv"
+        source.write_bytes(b"audio" if start == 0 else b"video")
+        return source
+
+    def audio(path, length):
+        energy = np.zeros(round(length))
+        if path.read_bytes() == b"audio":
+            energy[110] = 1
+        return np.full_like(energy, -80), energy, np.zeros_like(energy)
+
+    def visual(path, length, count):
+        if path.read_bytes() == b"audio":
+            raise RuntimeError("No video track")
+        return np.zeros(count)
+
+    def transcribe(path, lo, hi, language):
+        transcript_calls.append(path)
+        if not transcript_available:
+            raise RuntimeError("Transcription unavailable")
+        return [{"word": "Recovered", "start": 110, "end": 111}]
+
+    monkeypatch.setattr("clipper_studio.api.fetch_metadata", lambda *a: {"duration": duration})
+    monkeypatch.setattr("clipper_studio.api.fetch_chat", lambda *a: ({"duration": duration}, []))
+    monkeypatch.setattr("clipper_studio.api.download_section", download)
+    monkeypatch.setattr("clipper_studio.api.source_track_kinds",
+                        lambda path: {"audio", "video"} if path.read_bytes() == b"video" else {"audio"})
+    monkeypatch.setattr("clipper_studio.media_analysis._audio", audio)
+    monkeypatch.setattr("clipper_studio.media_analysis._visual", visual)
+    monkeypatch.setattr("clipper_studio.media_analysis._transcribe", transcribe)
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        jid = client.post("/api/jobs", json={"url": REPLAY_URL}).json()["id"]
+        base = f"/api/jobs/{jid}"
+        app.state.pending.join()
+        prior = client.get(base).json()["stages"]["transcript_generation"]
+        assert prior["status"] == "failed"
+        assert len(transcript_calls) == 1
+        assert client.post(f"{base}/stages/video_analysis/retry").status_code == 202
+        app.state.pending.join()
+        assert len(transcript_calls) == 1
+        assert client.get(base).json()["stages"]["transcript_generation"] == prior
+        transcript_available = True
+        assert client.post(f"{base}/stages/transcript_generation/retry").status_code == 202
+        app.state.pending.join()
+        job = client.get(base).json()
+        assert job["stages"]["transcript_generation"]["status"] == "completed"
+        assert job["moments"][0]["transcript"] == "Recovered"
+
+
+def test_segment_failures_advance_scan_and_preserve_partial_coverage(monkeypatch, tmp_path):
+    duration = 3800
+    ranges = media_ranges(duration)
+    paused, release = threading.Event(), threading.Event()
+    denied = "YouTube requires refreshed cookies to access this replay."
+
+    def download(url, folder, start, end, **options):
+        index = [segment.start for segment in ranges].index(start)
+        if index == 1:
+            raise TimeoutError("YouTube download exceeded its time limit.")
+        if index == 2:
+            raise YouTubeAccessError(denied)
+        if index == 3:
+            paused.set()
+            assert release.wait(8)
+        output = folder / "source.mkv"
+        output.write_bytes(b"media")
+        return output
+
+    monkeypatch.setattr("clipper_studio.api.fetch_metadata", lambda *a: {"duration": duration})
+    monkeypatch.setattr("clipper_studio.api.fetch_chat", lambda *a: ({"duration": duration}, []))
+    monkeypatch.setattr("clipper_studio.api.download_section", download)
+    monkeypatch.setattr("clipper_studio.api.source_track_kinds", lambda path: {"audio", "video"})
+    monkeypatch.setattr("clipper_studio.media_analysis._audio",
+                        lambda path, length: tuple(np.zeros(round(length)) for _ in range(3)))
+    monkeypatch.setattr("clipper_studio.media_analysis._visual", lambda p, d, n: np.zeros(n))
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        jid = client.post("/api/jobs", json={"url": REPLAY_URL}).json()["id"]
+        try:
+            assert paused.wait(5)
+            job = client.get(f"/api/jobs/{jid}").json()
+            assert job["analysis_detail"] == "Scanning source segment 4 of 5"
+            for name in ("video_analysis", "audio_analysis"):
+                assert job["stages"][name]["status"] == "processing"
+                assert job["stages"][name]["progress"] == 60
+        finally:
+            release.set()
+        app.state.pending.join()
+        job = client.get(f"/api/jobs/{jid}").json()
+        assert job["status"] == "completed"
+        for name in ("video_analysis", "audio_analysis"):
+            stage = job["stages"][name]
+            assert stage["status"] == "partially_completed"
+            assert stage["progress"] == 60
+            assert stage["error"] == denied
 
 
 def test_segmented_podcast_keeps_question_and_answer_in_one_conversation(monkeypatch):

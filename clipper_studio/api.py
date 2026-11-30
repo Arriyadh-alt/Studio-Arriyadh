@@ -1229,14 +1229,20 @@ def create_app(data_dir=None, analysis_workers=None, render_workers=None, metada
                 store.save(latest)
             return (saved["moments"] if isinstance(saved, dict) else saved), None
 
-        def publish(name, status, progress=None, error=None, artifacts=()):
-            set_stage(jid, generation, name, status, progress, error, artifacts)
-
         needed = {target}
         if podcast and target == "transcript_generation":
             needed.add("audio_analysis")
-        frozen = {name for name in ANALYSIS_STAGES if name not in needed and stage_states(job)[name]["status"] in RETRYABLE}
-        tracking = AnalysisTracker(cache, publish, check, frozen if target in ANALYSIS_STAGES else ())
+        segmented = duration >= SEGMENTED_MIN_SECONDS and not upload
+        other_retryable = {name for name in ANALYSIS_STAGES
+                           if name not in needed and stage_states(job)[name]["status"] in RETRYABLE}
+
+        def publish(name, status, progress=None, error=None, artifacts=()):
+            if segmented and target in ANALYSIS_STAGES and status == "skipped" and name in other_retryable:
+                return
+            set_stage(jid, generation, name, status, progress, error, artifacts)
+
+        tracking = AnalysisTracker(cache, publish, check,
+                                   other_retryable if target in ANALYSIS_STAGES and not segmented else ())
         language = job["request"].get("language")
         language = None if language == "auto" else language
         speakers = (job["request"].get("podcast") or {}).get("speakers")
@@ -1270,7 +1276,7 @@ def create_app(data_dir=None, analysis_workers=None, render_workers=None, metada
             return paths
 
         try:
-            if duration >= SEGMENTED_MIN_SECONDS and not upload:
+            if segmented:
                 def fetch(segment):
                     folder = cache.file(f"media/{segment.key}")
                     required = ("video",) if target == "video_analysis" else ()
@@ -1282,7 +1288,7 @@ def create_app(data_dir=None, analysis_workers=None, render_workers=None, metada
                             raise YouTubeAccessError("Analysis paused to preserve available disk space.")
                         folder.mkdir(parents=True, exist_ok=True)
                         return (download_section(job["url"], folder, segment.start, segment.end,
-                                                 max_height=240, analysis=True, check=check),)
+                                                 max_height=240, analysis=True, writeback=False, check=check),)
 
                     try:
                         source, = media(f"media/{segment.key}.json", download, track_kinds=source_track_kinds,
@@ -1297,6 +1303,7 @@ def create_app(data_dir=None, analysis_workers=None, render_workers=None, metada
 
                 moments = analyze_ranges(duration, count, lead, language, fetch=fetch, checkpoint=tracking.run,
                                          expect=tracking.expect, progress=progress, check=check,
+                                         failed=tracking.fail,
                                          podcast=podcast, speakers=speakers)
             else:
                 cache.root.mkdir(exist_ok=True)
@@ -1321,7 +1328,7 @@ def create_app(data_dir=None, analysis_workers=None, render_workers=None, metada
                                             progress=progress, checkpoint=tracking.run, expect=tracking.expect)
                     if audio is not None and video is None and "video_analysis" not in tracking.frozen:
                         publish("video_analysis", "processing")
-                        tracking.errors["video_analysis"].add("source")
+                        tracking.fail("video_analysis", "source")
             check()
             tracking.finish()
             with store.lock:

@@ -169,6 +169,7 @@ def test_ai_publishes_and_renders_while_chat_is_scoring(monkeypatch, tmp_path, a
         try:
             assert scoring.wait(5)
             published = wait_job(client, jid, lambda job: job["analysis_complete"] and
+                                 (not cancel or job["status"] == "completed") and
                                  any(clip["status"] == "ready" for clip in job["clips"]))
             assert published["moments"][0]["sources"] == ["ai"]
             assert published["stages"]["chat_analysis"]["status"] == "processing"

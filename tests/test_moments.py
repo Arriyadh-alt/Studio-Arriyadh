@@ -1,8 +1,29 @@
 import subprocess
+import sys
+from itertools import count
+from types import SimpleNamespace
 
 import pytest
 
-from shorts_clipper.moments import analyze_media
+from shorts_clipper.moments import _frames, analyze_media
+
+
+def test_analysis_frames_have_a_deadline_even_with_continuous_output(monkeypatch):
+    spawn = subprocess.Popen
+    procs = []
+
+    def stream(*args, **kwargs):
+        proc = spawn([sys.executable, "-c", "import os; os.write(1, b'x' * 1024)"], **kwargs)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr("shorts_clipper.moments.subprocess", SimpleNamespace(Popen=stream, PIPE=subprocess.PIPE))
+    monkeypatch.setattr("shorts_clipper.moments.time", SimpleNamespace(monotonic=count().__next__))
+    frames = _frames("dummy", [], 1, 60, timeout=5)
+    assert next(frames) == b"x"
+    with pytest.raises(TimeoutError, match="exceeded its analysis time limit"):
+        list(frames)
+    assert procs[0].returncode is not None
 
 
 @pytest.fixture
