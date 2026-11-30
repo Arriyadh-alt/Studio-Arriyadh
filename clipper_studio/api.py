@@ -1282,7 +1282,7 @@ def create_app(data_dir=None, analysis_workers=None, render_workers=None, metada
                             raise YouTubeAccessError("Analysis paused to preserve available disk space.")
                         folder.mkdir(parents=True, exist_ok=True)
                         return (download_section(job["url"], folder, segment.start, segment.end,
-                                                 max_height=240, analysis=True, check=check),)
+                                                 max_height=240, analysis=True, writeback=False, check=check),)
 
                     try:
                         source, = media(f"media/{segment.key}.json", download, track_kinds=source_track_kinds,
@@ -1297,6 +1297,7 @@ def create_app(data_dir=None, analysis_workers=None, render_workers=None, metada
 
                 moments = analyze_ranges(duration, count, lead, language, fetch=fetch, checkpoint=tracking.run,
                                          expect=tracking.expect, progress=progress, check=check,
+                                         failed=tracking.fail,
                                          podcast=podcast, speakers=speakers)
             else:
                 cache.root.mkdir(exist_ok=True)
@@ -1321,7 +1322,7 @@ def create_app(data_dir=None, analysis_workers=None, render_workers=None, metada
                                             progress=progress, checkpoint=tracking.run, expect=tracking.expect)
                     if audio is not None and video is None and "video_analysis" not in tracking.frozen:
                         publish("video_analysis", "processing")
-                        tracking.errors["video_analysis"].add("source")
+                        tracking.fail("video_analysis", "source")
             check()
             tracking.finish()
             with store.lock:

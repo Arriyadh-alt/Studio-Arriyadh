@@ -18,7 +18,7 @@ COOKIE_WAIT_TIMEOUT = 480
 
 
 def run_download(operation, args, kwargs=None, *, timeout, check=lambda: None):
-    waiting_for_cookies = operation in ("section", "media")
+    waiting_for_cookies = operation in ("section", "media") and (kwargs or {}).get("writeback", True)
     deadline = time.monotonic() + (COOKIE_WAIT_TIMEOUT if waiting_for_cookies else timeout)
     with TemporaryDirectory(prefix="clipper-download-") as directory:
         request, result = Path(directory) / "request.json", Path(directory) / "result.json"

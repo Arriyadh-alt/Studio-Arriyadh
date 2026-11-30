@@ -57,8 +57,11 @@ status, progress, and attempts, and provides retry controls for failed or
 partially completed stages.
 
 YouTube sources at least one hour long are scanned in 15-minute ranges with
-overlapping margins. For gaming, only candidate peaks from the global scan
-are transcribed. For podcasts, source-relative transcript chunks are joined before
+overlapping margins. Scans advance past unavailable ranges; while scanning,
+stage progress counts attempted ranges, and a partially completed stage reports
+usable coverage when it finishes. Analysis range downloads use private cookie
+copies without writing back to the shared cookie file. For gaming, only candidate
+peaks from the global scan are transcribed. For podcasts, source-relative transcript chunks are joined before
 identifying speakers, topics, and complete-conversation moments. Long jobs are
 limited by infrastructure (e.g. source access and available disk), not a fixed
 stream-duration ceiling. This is a local backend, with no
@@ -123,6 +126,8 @@ and use only media you are authorized to access.
   their clip resets them to `suggested`.
   Moments expose id/rank/sources, start/end/peak/duration, score/ai_score/chat_score,
   title/description/reason/category/signals/transcript/message_sample/status/clip_id.
+  Detector provenance is the plural `sources` array: `["ai"]`, `["chat"]`, or
+  `["ai", "chat"]`. There is no singular `source` field.
   Agreements retain source boundaries under `alternatives.ai` and `.chat`.
 - `GET /api/jobs` → array of jobs; add `?summary=true` for recent-stream cards
   without activity and clips, including `clip_count` and `queue_position`.

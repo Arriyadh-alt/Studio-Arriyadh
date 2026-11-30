@@ -44,7 +44,7 @@ def _stitch(target, local, segment, block=1):
 
 
 def analyze_ranges(duration, clips, lead, language, *, fetch, checkpoint, expect, progress, check,
-                   podcast=False, speakers=None):
+                   failed=lambda *args: None, podcast=False, speakers=None):
     ranges = media_ranges(duration)
     count = len(ranges)
     expect("audio_analysis", count * (2 if podcast else 1))
@@ -70,6 +70,12 @@ def analyze_ranges(duration, clips, lead, language, *, fetch, checkpoint, expect
         except Exception as error:
             check()
             last_error = error
+            failed("audio_analysis", f"scan-{segment.key}", error)
+            if podcast:
+                failed("audio_analysis", f"voices-{segment.key}", error)
+                failed("transcript_generation", f"conversation-{segment.key}", error)
+            else:
+                failed("video_analysis", f"scan-{segment.key}", error)
             continue
 
         def audio_scan():
@@ -84,6 +90,7 @@ def analyze_ranges(duration, clips, lead, language, *, fetch, checkpoint, expect
             check()
             last_error = error
             if not podcast:
+                failed("video_analysis", f"scan-{segment.key}", error)
                 continue
             result = ()
         sources[segment.first] = source
@@ -118,6 +125,7 @@ def analyze_ranges(duration, clips, lead, language, *, fetch, checkpoint, expect
                 valid_video = True
             except Exception:
                 check()
+    progress(.5, f"Scanned {count} source segments")
     if not sources:
         raise last_error or ValueError("No playable analysis segments were found")
     if podcast:

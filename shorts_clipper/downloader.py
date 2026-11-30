@@ -73,7 +73,8 @@ def download_analysis_media(url: str, output_dir: Path, cookies: Path | None = N
 
 
 def download_section(url: str, output_dir: Path, start: float, end: float, max_height: int = 1080,
-                     cookies: Path | None = None, proxy: str | None = None, *, analysis=False, on_start=None) -> Path:
+                     cookies: Path | None = None, proxy: str | None = None, *, analysis=False, on_start=None,
+                     writeback=True) -> Path:
     """Download a frame-accurate range, using compact formats for analysis.
 
     Raises ValueError if the range starts past the end of the video.
@@ -99,7 +100,7 @@ def download_section(url: str, output_dir: Path, start: float, end: float, max_h
     }
     options.update(socket_timeout=25, retries=2, fragment_retries=2,
                    external_downloader_args={"ffmpeg_i": ["-rw_timeout", "25000000"]})
-    with cookie_options(cookies, proxy=proxy) as authentication:
+    with cookie_options(cookies, proxy=proxy, writeback=writeback) as authentication:
         if on_start is not None:
             on_start()
         try:
