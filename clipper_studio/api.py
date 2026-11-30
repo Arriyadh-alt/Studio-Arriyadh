@@ -1235,8 +1235,9 @@ def create_app(data_dir=None, analysis_workers=None, render_workers=None, metada
         needed = {target}
         if podcast and target == "transcript_generation":
             needed.add("audio_analysis")
+        segmented = duration >= SEGMENTED_MIN_SECONDS and not upload
         frozen = {name for name in ANALYSIS_STAGES if name not in needed and stage_states(job)[name]["status"] in RETRYABLE}
-        tracking = AnalysisTracker(cache, publish, check, frozen if target in ANALYSIS_STAGES else ())
+        tracking = AnalysisTracker(cache, publish, check, frozen if target in ANALYSIS_STAGES and not segmented else ())
         language = job["request"].get("language")
         language = None if language == "auto" else language
         speakers = (job["request"].get("podcast") or {}).get("speakers")
@@ -1270,7 +1271,7 @@ def create_app(data_dir=None, analysis_workers=None, render_workers=None, metada
             return paths
 
         try:
-            if duration >= SEGMENTED_MIN_SECONDS and not upload:
+            if segmented:
                 def fetch(segment):
                     folder = cache.file(f"media/{segment.key}")
                     required = ("video",) if target == "video_analysis" else ()

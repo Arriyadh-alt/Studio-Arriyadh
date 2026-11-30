@@ -559,6 +559,57 @@ def test_segmented_video_retry_redownloads_only_audio_only_segments(tmp_path, mo
         assert json.loads(manifest.read_text())["tracks"] == ["audio", "video"]
 
 
+@pytest.mark.parametrize(("content", "target", "dependent"), [
+    ("gaming", "audio_analysis", "video_analysis"),
+    ("gaming", "video_analysis", "audio_analysis"),
+    ("podcast", "audio_analysis", "transcript_generation"),
+])
+def test_segment_retry_unblocks_dependent_stages_after_download_failure(
+        monkeypatch, tmp_path, content, target, dependent):
+    duration = 3800
+    recovered = False
+
+    def download(url, folder, start, end, **kwargs):
+        if not recovered:
+            raise YouTubeAccessError("Refresh YouTube cookies.")
+        source = folder / "source.mkv"
+        source.write_bytes(b"media")
+        return source
+
+    def no_chat(*args):
+        raise ChatReplayError("No chat")
+
+    monkeypatch.setattr("clipper_studio.api.fetch_metadata", lambda *a: {"duration": duration})
+    monkeypatch.setattr("clipper_studio.api.fetch_chat", no_chat)
+    monkeypatch.setattr("clipper_studio.api.download_section", download)
+    monkeypatch.setattr("clipper_studio.api.source_track_kinds", lambda path: {"audio", "video"})
+    monkeypatch.setattr("clipper_studio.media_analysis._audio",
+                        lambda path, length: tuple(np.zeros(round(length)) for _ in range(3)))
+    monkeypatch.setattr("clipper_studio.media_analysis._visual", lambda p, d, n: np.zeros(n))
+    monkeypatch.setattr("clipper_studio.media_analysis.voice_features", lambda *a: np.zeros((0, 25)))
+    monkeypatch.setattr("clipper_studio.media_analysis.transcribe_all", lambda *a: [])
+    monkeypatch.setattr("clipper_studio.media_analysis.analyze_podcast", lambda *a, **k: [])
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        jid = client.post("/api/jobs", json={"url": REPLAY_URL, "content_type": content}).json()["id"]
+        base = f"/api/jobs/{jid}"
+        app.state.pending.join()
+        before = client.get(base).json()
+        assert before["status"] == "failed"
+        for name in (target, dependent):
+            assert before["stages"][name]["status"] == "failed"
+            assert not before["stages"][name]["artifacts"]
+        recovered = True
+        assert client.post(f"{base}/stages/{target}/retry").status_code == 202
+        app.state.pending.join()
+        after = client.get(base).json()
+        for name in (target, dependent):
+            assert after["stages"][name]["status"] == "completed"
+            assert after["stages"][name]["artifacts"]
+        assert after["status"] == "completed"
+        assert after["ai_error"] is None
+
+
 def test_segment_failures_advance_scan_and_preserve_partial_coverage(monkeypatch, tmp_path):
     duration = 3800
     ranges = media_ranges(duration)

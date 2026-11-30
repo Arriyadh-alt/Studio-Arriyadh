@@ -112,7 +112,9 @@ and use only media you are authorized to access.
   and exposes `chat_retrying` while queued or running.
 - `POST /api/jobs/{id}/stages/{name}/retry` → 202 `{id}` for a failed or
   partially completed stage. Returns 409 while the job is active or if that
-  stage is not retryable. The stage's names and records are in the job's
+  stage is not retryable. Segmented analysis retries reuse completed checkpoints
+  and resume missing work across stages that share the source segments.
+  The stage's names and records are in the job's
   `stages` object; each record includes status, progress (0–100), attempts,
   error, and job-relative artifact references.
 - `POST /api/jobs/{id}/resume` → 202 `{id}` to resume incomplete analysis
